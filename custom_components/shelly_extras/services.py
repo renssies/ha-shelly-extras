@@ -7,7 +7,7 @@ color, color temperature) on lights provided by the core Shelly integration
 Home Assistant's own ``light.turn_on`` always powers a light on when you set a
 property. Shelly devices, however, accept property changes independently of the
 on/off state: RPC (Gen2+) devices via ``<Component>.Set`` with the ``on`` field
-omitted, and block (Gen1) devices via ``set_state`` with the ``turn`` field
+omitted (through the core light's own setter since HA 2026.12), and block (Gen1) devices via ``set_state`` with the ``turn`` field
 omitted. This action reuses the core Shelly integration's own device connection
 and error handling to do exactly that.
 
@@ -32,6 +32,7 @@ from homeassistant.components.shelly.const import (
     DUAL_MODE_LIGHT_MODELS,
     RPC_MIN_TRANSITION_TIME_SEC,
 )
+from homeassistant.components.shelly.entity import rpc_call
 from homeassistant.components.shelly.light import BlockShellyLight, RpcShellyLightBase
 from homeassistant.components.shelly.utils import brightness_to_percentage
 from homeassistant.const import ATTR_ENTITY_ID
@@ -258,10 +259,31 @@ def _resolve_shelly_light(
     return None
 
 
+_MISSING = object()
+
+
+def _ledstrip_effect_uses_rgb(entity: RpcShellyLightBase) -> bool:
+    """Return False for an LED strip whose current effect takes no RGB color.
+
+    Since 2026.12 core Shelly knows each LedStrip effect's controls and refuses
+    an RGB color for effects without one; we skip the color in that case.
+    Non-strip lights, and HA versions without effect info, always return True.
+    """
+    if "effect" not in entity.status:
+        return True
+    runtime_data = entity.coordinator.config_entry.runtime_data
+    effects = getattr(runtime_data, "rpc_ledstrip_effects", _MISSING)
+    if effects is _MISSING:
+        return True
+    if effects is None or (info := effects.get(entity.status["effect"])) is None:
+        return False
+    return "rgb" in info["controls"]
+
+
 async def _apply_rpc(entity: RpcShellyLightBase, props: LightProperties) -> list[str]:
     """Apply properties to an RPC (Gen2+) Shelly light without touching power."""
     modes: set[ColorMode] = entity.supported_color_modes or set()
-    params: dict[str, Any] = {"id": entity._id}  # noqa: SLF001
+    params: dict[str, Any] = {}
     applied: list[str] = []
 
     if props.brightness is not None and brightness_supported(modes):
@@ -270,7 +292,11 @@ async def _apply_rpc(entity: RpcShellyLightBase, props: LightProperties) -> list
     if props.color_temp_kelvin is not None and ColorMode.COLOR_TEMP in modes:
         params["ct"] = props.color_temp_kelvin
         applied.append(ATTR_COLOR_TEMP_KELVIN)
-    if props.rgb_color is not None and modes & {ColorMode.RGB, ColorMode.RGBW}:
+    if (
+        props.rgb_color is not None
+        and modes & {ColorMode.RGB, ColorMode.RGBW}
+        and _ledstrip_effect_uses_rgb(entity)
+    ):
         params["rgb"] = list(props.rgb_color)
         applied.append(ATTR_RGB_COLOR)
     if props.rgbw_color is not None and ColorMode.RGBW in modes:
@@ -292,8 +318,27 @@ async def _apply_rpc(entity: RpcShellyLightBase, props: LightProperties) -> list
         elif {ATTR_RGB_COLOR, ATTR_RGBW_COLOR} & set(applied):
             params["mode"] = "rgb"
 
-    await entity.call_rpc(f"{entity._component}.Set", params)  # noqa: SLF001
+    await _rpc_set(entity, params)
     return applied
+
+
+@rpc_call
+async def _rpc_set(entity: RpcShellyLightBase, params: dict[str, Any]) -> None:
+    """Send ``<Component>.Set`` for a core RPC light, without the ``on`` field.
+
+    Wrapped in core Shelly's ``rpc_call`` so connection, RPC and auth errors are
+    handled exactly like the core light's own commands.
+    """
+    if hasattr(entity, "_async_set"):
+        # 2026.12+: each light class routes to its typed aioshelly setter
+        # (light_set, cct_set, rgbcct_set, ledstrip_set, ...), which adds the id.
+        await entity._async_set(params)  # noqa: SLF001
+        return
+    # Up to 2026.11: the component name lives on the class.
+    await entity.coordinator.device.call_rpc(
+        f"{entity._component}.Set",  # noqa: SLF001
+        {"id": entity._id, **params},  # noqa: SLF001
+    )
 
 
 async def _apply_block(entity: BlockShellyLight, props: LightProperties) -> list[str]:
